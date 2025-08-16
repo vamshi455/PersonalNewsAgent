@@ -1,0 +1,489 @@
+"""
+LangChain News Chatbot (Python)
+================================
+A personal chatbot that keeps browsing the internet for news on topics you subscribe to,
+indexes them locally, and answers your questions using the latest articles.
+
+Features
+- Subscribe/Unsubscribe to topics (e.g., "AI policy", "Chicago Bulls", "quantum computing").
+- Periodic background collection from Google News RSS (no paid API required).
+- Robust article text extraction with `trafilatura`.
+- Local SQLite to track articles & subscriptions; local Chroma vector DB for retrieval.
+- Chat using LangChain + your preferred LLM (OpenAI by default, pluggable).
+- On-demand live search tool during chat for fresh results if your question is out-of-scope.
+
+Quick start
+-----------
+1) Python 3.10+
+2) `pip install -r requirements.txt` (requirements listed below)
+3) Set env vars (e.g., in a `.env` file):
+   OPENAI_API_KEY=sk-...
+4) Run: `python app.py`
+
+Requirements (put these in requirements.txt)
+-------------------------------------------
+langchain>=0.2.10
+langchain-core>=0.2.30
+langchain-openai>=0.1.22
+chromadb>=0.5.4
+trafilatura>=1.7.0
+feedparser>=6.0.11
+pydantic>=2.8.2
+python-dotenv>=1.0.1
+APScheduler>=3.10.4
+fastapi>=0.112.0
+uvicorn>=0.30.5
+httpx>=0.27.0
+rich>=13.7.1
+
+Notes
+-----
+- This app uses Google News RSS (public) to discover URLs and then fetches article text.
+- Be mindful of target sites' robots/ToS. This is for personal use/learning.
+- For non-OpenAI models, swap ChatOpenAI with your preferred LangChain chat model.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import time
+import hashlib
+import threading
+from datetime import datetime
+from typing import List, Dict, Any, Optional, Tuple
+
+import feedparser
+import httpx
+import trafilatura
+from apscheduler.schedulers.background import BackgroundScheduler
+from dotenv import load_dotenv
+from pydantic import BaseModel
+from rich.console import Console
+from rich.table import Table
+
+# LangChain imports
+from langchain_openai import ChatOpenAI, OpenAIEmbeddings
+from langchain_core.documents import Document
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import RunnableLambda, RunnableParallel
+from langchain_core.output_parsers import StrOutputParser
+from langchain.vectorstores import Chroma
+
+console = Console()
+load_dotenv()
+
+APP_DIR = os.path.join(os.path.dirname(__file__), "newsbot_data")
+DB_PATH = os.path.join(APP_DIR, "news.db")
+CHROMA_DIR = os.path.join(APP_DIR, "chroma")
+USER_AGENT = "Mozilla/5.0 (compatible; NewsBot/1.0; +https://example.com/bot)"
+
+os.makedirs(APP_DIR, exist_ok=True)
+os.makedirs(CHROMA_DIR, exist_ok=True)
+
+########################
+# Database setup
+########################
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS subscriptions (
+    topic TEXT PRIMARY KEY
+);
+
+CREATE TABLE IF NOT EXISTS articles (
+    id TEXT PRIMARY KEY,
+    url TEXT UNIQUE,
+    title TEXT,
+    published TEXT,
+    topic TEXT,
+    content TEXT,
+    summary TEXT
+);
+"""
+
+def get_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    return conn
+
+with get_db() as conn:
+    conn.executescript(SCHEMA_SQL)
+    conn.commit()
+
+########################
+# Subscriptions API
+########################
+
+def add_subscription(topic: str) -> None:
+    topic = topic.strip()
+    if not topic:
+        return
+    with get_db() as conn:
+        conn.execute("INSERT OR IGNORE INTO subscriptions(topic) VALUES (?)", (topic,))
+        conn.commit()
+
+
+def remove_subscription(topic: str) -> None:
+    with get_db() as conn:
+        conn.execute("DELETE FROM subscriptions WHERE topic = ?", (topic,))
+        conn.commit()
+
+
+def list_subscriptions() -> List[str]:
+    with get_db() as conn:
+        rows = conn.execute("SELECT topic FROM subscriptions ORDER BY topic").fetchall()
+    return [r[0] for r in rows]
+
+########################
+# News discovery & fetch
+########################
+
+GOOGLE_NEWS_RSS = "https://news.google.com/rss/search?q={query}&hl=en-US&gl=US&ceid=US:en"
+
+class FetchedArticle(BaseModel):
+    id: str
+    url: str
+    title: str
+    published: str
+    topic: str
+    content: str
+
+
+def make_id(url: str) -> str:
+    return hashlib.sha256(url.encode("utf-8")).hexdigest()[:32]
+
+
+def search_news_rss(query: str, max_items: int = 15) -> List[Dict[str, Any]]:
+    """Return RSS entries for a query from Google News."""
+    feed_url = GOOGLE_NEWS_RSS.format(query=httpx.QueryParams({"q": query}).get("q"))
+    parsed = feedparser.parse(feed_url)
+    entries = []
+    for e in parsed.entries[:max_items]:
+        url = getattr(e, "link", None) or getattr(e, "id", None)
+        if not url:
+            continue
+        entries.append({
+            "title": getattr(e, "title", ""),
+            "url": url,
+            "published": getattr(e, "published", ""),
+        })
+    return entries
+
+
+def fetch_article_text(url: str, timeout: int = 20) -> Optional[str]:
+    """Fetch and extract main text with trafilatura."""
+    try:
+        with httpx.Client(headers={"User-Agent": USER_AGENT}, follow_redirects=True, timeout=timeout) as client:
+            resp = client.get(url)
+            if resp.status_code >= 400:
+                return None
+            downloaded = trafilatura.extract(resp.text, url=url, include_links=False, include_comments=False)
+            return downloaded
+    except Exception:
+        return None
+
+
+def upsert_article(a: FetchedArticle) -> None:
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO articles(id, url, title, published, topic, content)
+            VALUES(?,?,?,?,?,?)
+            ON CONFLICT(url) DO UPDATE SET
+                title=excluded.title,
+                published=excluded.published,
+                topic=excluded.topic,
+                content=CASE WHEN excluded.content IS NOT NULL AND length(excluded.content) > length(content) THEN excluded.content ELSE content END
+            """,
+            (a.id, a.url, a.title, a.published, a.topic, a.content or ""),
+        )
+        conn.commit()
+
+
+def crawl_topics(topics: List[str], per_topic: int = 15) -> int:
+    """Discover and store new articles for each topic. Returns number of newly seen URLs."""
+    new_count = 0
+    for topic in topics:
+        entries = search_news_rss(topic, max_items=per_topic)
+        for e in entries:
+            url = e["url"]
+            article_id = make_id(url)
+            # Check if exists
+            with get_db() as conn:
+                row = conn.execute("SELECT id FROM articles WHERE url=?", (url,)).fetchone()
+            if row:
+                continue
+            content = fetch_article_text(url) or ""
+            upsert_article(FetchedArticle(id=article_id, url=url, title=e["title"], published=e["published"], topic=topic, content=content))
+            new_count += 1
+    return new_count
+
+########################
+# Summarization & indexing
+########################
+
+EMBED_MODEL = OpenAIEmbeddings if os.getenv("OPENAI_API_KEY") else None
+
+
+def get_vectorstore() -> Chroma:
+    if EMBED_MODEL is None:
+        raise RuntimeError("Set OPENAI_API_KEY or wire a different embedding model.")
+    return Chroma(collection_name="news", persist_directory=CHROMA_DIR, embedding_function=EMBED_MODEL())
+
+
+SUMMARY_PROMPT = ChatPromptTemplate.from_messages([
+    ("system", """
+    You are a helpful assistant that writes tight, factual news summaries.
+    - Write 2-5 bullet points highlighting the key facts, actors, numbers, and dates.
+    - Keep each bullet under 30 words.
+    - Do not speculate.
+    """),
+    ("human", "Summarize the article titled '{title}'.\n\nContent:\n{content}\n\nWrite bullets:")
+])
+
+
+def summarize_with_llm(title: str, content: str, model_name: str = "gpt-4o-mini") -> str:
+    llm = ChatOpenAI(model=model_name, temperature=0)
+    chain = SUMMARY_PROMPT | llm | StrOutputParser()
+    try:
+        return chain.invoke({"title": title, "content": content[:15000]})
+    except Exception:
+        return ""
+
+
+def summarize_and_index(batch_size: int = 50) -> int:
+    """Summarize any articles missing a summary and add to vectorstore."""
+    with get_db() as conn:
+        rows = conn.execute("SELECT id, title, content, url, topic FROM articles WHERE (summary IS NULL OR summary='') ORDER BY rowid DESC LIMIT ?", (batch_size,)).fetchall()
+    if not rows:
+        return 0
+
+    vs = get_vectorstore()
+    docs: List[Document] = []
+    updates: List[Tuple[str, str]] = []  # (id, summary)
+
+    for (id_, title, content, url, topic) in rows:
+        if not content:
+            continue
+        summary = summarize_with_llm(title, content)
+        updates.append((id_, summary))
+        docs.append(Document(page_content=summary or content[:1000], metadata={"id": id_, "title": title, "url": url, "topic": topic}))
+
+    if docs:
+        vs.add_documents(docs)
+        with get_db() as conn:
+            conn.executemany("UPDATE articles SET summary=? WHERE id=?", [(s, i) for (i, s) in updates])
+            conn.commit()
+    return len(docs)
+
+########################
+# Chat
+########################
+
+CHAT_SYS_PROMPT = (
+    "You are a personal news assistant. Answer with up-to-date facts from the provided context. "
+    "Cite titles with dates and include the URL in parentheses. If unsure, say so and propose a live search."
+)
+
+REPLY_PROMPT = ChatPromptTemplate.from_messages([
+    ("system", CHAT_SYS_PROMPT),
+    ("human", "Question: {question}\n\nContext:\n{context}\n\nAnswer:")
+])
+
+
+def retrieve_context(query: str, k: int = 6) -> List[Document]:
+    vs = get_vectorstore()
+    return vs.similarity_search(query, k=k)
+
+
+def format_context(docs: List[Document]) -> str:
+    lines = []
+    for d in docs:
+        meta = d.metadata or {}
+        title = meta.get("title", "Untitled")
+        url = meta.get("url", "")
+        topic = meta.get("topic", "")
+        lines.append(f"- [{title}] ({url}) — topic: {topic}\n  {d.page_content}")
+    return "\n".join(lines)
+
+
+def chat_once(question: str, model_name: str = "gpt-4o-mini") -> str:
+    docs = retrieve_context(question)
+    context = format_context(docs) if docs else "(no context)"
+
+    llm = ChatOpenAI(model=model_name, temperature=0.2)
+    chain = REPLY_PROMPT | llm | StrOutputParser()
+    answer = chain.invoke({"question": question, "context": context})
+
+    # Simple heuristic: if we have no context or the model says it's unsure, run a live search once
+    if (not docs) or ("unsure" in answer.lower() or "I don't have" in answer):
+        fresh_docs = live_search_tool(question)
+        if fresh_docs:
+            fresh_context = format_context(fresh_docs)
+            answer = chain.invoke({"question": question, "context": fresh_context})
+    return answer
+
+########################
+# Live search tool (on-demand during chat)
+########################
+
+def live_search_tool(query: str, max_items: int = 5) -> List[Document]:
+    entries = search_news_rss(query, max_items=max_items)
+    docs: List[Document] = []
+    for e in entries:
+        url = e["url"]
+        text = fetch_article_text(url) or ""
+        if not text:
+            continue
+        title = e["title"]
+        doc = Document(page_content=summary_with_fallback(title, text), metadata={"title": title, "url": url, "topic": "(live)"})
+        docs.append(doc)
+    return docs
+
+
+def summary_with_fallback(title: str, content: str) -> str:
+    s = summarize_with_llm(title, content)
+    return s or content[:1000]
+
+########################
+# Scheduler
+########################
+
+class SchedulerController:
+    def __init__(self, interval_minutes: int = 120):
+        self.scheduler = BackgroundScheduler(daemon=True)
+        self.interval = interval_minutes
+        self._lock = threading.Lock()
+
+    def start(self):
+        self.scheduler.add_job(self.job_run, "interval", minutes=self.interval, id="news_job", max_instances=1, coalesce=True)
+        self.scheduler.start()
+
+    def job_run(self):
+        with self._lock:
+            topics = list_subscriptions()
+            if not topics:
+                console.log("[yellow]No subscriptions yet; skipping crawl.")
+                return
+            console.log(f"Crawling {len(topics)} topics…")
+            new_count = crawl_topics(topics)
+            console.log(f"Discovered {new_count} new URLs. Summarizing & indexing…")
+            added = summarize_and_index()
+            console.log(f"Indexed {added} new docs.")
+
+########################
+# Minimal CLI
+########################
+
+def show_menu():
+    table = Table(title="Personal NewsBot — Commands")
+    table.add_column("Command")
+    table.add_column("Description")
+    table.add_row("add <topic>", "Subscribe to a topic")
+    table.add_row("rm <topic>", "Unsubscribe a topic")
+    table.add_row("ls", "List topics")
+    table.add_row("crawl", "Fetch now and index")
+    table.add_row("ask <question>", "Ask the chatbot")
+    table.add_row("quit", "Exit")
+    console.print(table)
+
+
+def cli_loop():
+    show_menu()
+    sched = SchedulerController(interval_minutes=120)
+    try:
+        sched.start()
+    except Exception as e:
+        console.log(f"[red]Scheduler failed to start: {e}")
+
+    while True:
+        try:
+            cmd = input("newsbot> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not cmd:
+            continue
+        if cmd == "ls":
+            topics = list_subscriptions()
+            if not topics:
+                console.print("[yellow]No topics yet. add <topic> to begin.")
+            else:
+                console.print("\n".join(f"- {t}" for t in topics))
+        elif cmd.startswith("add "):
+            add_subscription(cmd[4:])
+            console.print("[green]Added.")
+        elif cmd.startswith("rm "):
+            remove_subscription(cmd[3:])
+            console.print("[green]Removed.")
+        elif cmd == "crawl":
+            topics = list_subscriptions()
+            if not topics:
+                console.print("[yellow]Add topics first.")
+                continue
+            new_count = crawl_topics(topics)
+            console.print(f"Discovered {new_count} new URLs. Summarizing & indexing…")
+            added = summarize_and_index()
+            console.print(f"Indexed {added} new docs.")
+        elif cmd.startswith("ask "):
+            q = cmd[4:]
+            ans = chat_once(q)
+            console.print(ans)
+        elif cmd in {"quit", "exit"}:
+            break
+        else:
+            show_menu()
+
+########################
+# Optional: FastAPI (simple HTTP interface)
+########################
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+
+api = FastAPI(title="Personal NewsBot API")
+
+@api.get("/subscriptions")
+def api_list_subs():
+    return {"topics": list_subscriptions()}
+
+@api.post("/subscriptions")
+def api_add_sub(topic: str):
+    add_subscription(topic)
+    return {"ok": True}
+
+@api.delete("/subscriptions")
+def api_rm_sub(topic: str):
+    remove_subscription(topic)
+    return {"ok": True}
+
+@api.post("/crawl")
+def api_crawl():
+    topics = list_subscriptions()
+    if not topics:
+        return JSONResponse({"ok": False, "error": "no topics"}, status_code=400)
+    new_count = crawl_topics(topics)
+    added = summarize_and_index()
+    return {"ok": True, "new_urls": new_count, "indexed": added}
+
+class ChatRequest(BaseModel):
+    question: str
+
+@api.post("/chat")
+def api_chat(req: ChatRequest):
+    return {"answer": chat_once(req.question)}
+
+########################
+# Entry
+########################
+if __name__ == "__main__":
+    # If RUN_SERVER=1, start FastAPI; else run CLI
+    if os.getenv("RUN_SERVER") == "1":
+        # Start scheduler in API mode too
+        try:
+            SchedulerController(interval_minutes=int(os.getenv("CRAWL_EVERY_MINUTES", "120"))).start()
+        except Exception as e:
+            console.log(f"[red]Scheduler start failed: {e}")
+        import uvicorn
+        uvicorn.run(api, host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
+    else:
+        cli_loop()
